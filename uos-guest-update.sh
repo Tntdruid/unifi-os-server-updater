@@ -222,8 +222,19 @@ uos_config_dir() {
   echo "${home:-/home/uosserver}/.local/share/containers/storage/volumes/uosserver_data/_data/unifi-core/config"
 }
 
-uos_ctl() { # start|stop   (9>&-: a long-lived child must not keep our lock)
-  if command -v uosserver >/dev/null; then uosserver "$1" 9>&-; else systemctl "$1" uosserver.service; fi
+# podman as the user that owns the UniFi OS container (9>&-: a child must not keep our lock)
+uos_podman() {
+  local home
+  if podman container exists uosserver 2>/dev/null; then podman "$@" 9>&-; return; fi
+  home="$(getent passwd uosserver | cut -d: -f6)"
+  (cd / && runuser -u uosserver -- env HOME="$home" XDG_RUNTIME_DIR="/run/user/$(id -u uosserver)" podman "$@") 9>&-
+}
+
+# Make UniFi OS load the certificate files. Not through the uosserver command: its start/stop
+# subcommands are gone in 5.1.42. unifi-core, inside the container, is what reads the files.
+reload_unifi_core() {
+  uos_podman exec uosserver systemctl restart unifi-core || return 1
+  uos_podman exec uosserver systemctl try-reload-or-restart nginx >/dev/null 2>&1 || true
 }
 
 # Certificate UniFi OS actually serves right now (PEM, empty if unreachable)
@@ -291,16 +302,15 @@ restore_cert() {
   local dir f
   dir="$(uos_config_dir)"
   log "Restoring the previous certificate"
-  uos_ctl stop || true
   for f in unifi-core.crt unifi-core.key; do
     if [[ -e "$dir/$f.uos-bak" ]]; then cp -p "$dir/$f.uos-bak" "$dir/$f"; else rm -f "$dir/$f"; fi
   done
-  uos_ctl start || log "ERROR: could not start UniFi OS"
+  reload_unifi_core || systemctl restart uosserver.service || log "ERROR: could not restart UniFi OS"
 }
 
-wait_served() { # <fingerprint>
+wait_served() { # <fingerprint> <tries, 10 s apart>
   local i
-  for ((i = 0; i < 30; i++)); do
+  for ((i = 0; i < $2; i++)); do
     [[ "$(served_cert | cert_fp)" == "$1" ]] && return 0
     sleep 10
   done
@@ -326,14 +336,16 @@ install_cert() { # <domain>
     rm -f "$dir/$f.uos-bak"
     if [[ -e "$dir/$f" ]]; then cp -p "$dir/$f" "$dir/$f.uos-bak"; fi
   done
-  log "Installing the certificate for $1 (UniFi OS restarts)"
+  log "Installing the certificate for $1 (the web UI restarts)"
   CERT_DIRTY=1
-  uos_ctl stop
   put_file "$crt" "$dir/unifi-core.crt"
   put_file "$key" "$dir/unifi-core.key"
-  uos_ctl start
+  if ! { reload_unifi_core && wait_served "$fp" 18; }; then
+    log "Restarting unifi-core was not enough, restarting uosserver.service"
+    systemctl restart uosserver.service || die "Could not restart UniFi OS"
+    wait_served "$fp" 30 || die "UniFi OS does not serve the new certificate"
+  fi
   wait_healthy || die "UniFi OS did not come up with the new certificate"
-  wait_served "$fp" || die "UniFi OS does not serve the new certificate"
   CERT_DIRTY=0
   log "Certificate installed, valid until $(openssl x509 -noout -enddate <"$crt" | cut -d= -f2)"
 }

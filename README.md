@@ -88,7 +88,7 @@ SUCCESS: UniFi OS Server is on 5.1.42
   (template *Edit zone DNS*, limited to your domain) and stores it in the guest, readable by root only.
   By continuing you accept the Let's Encrypt terms of service.
 - Already have a certbot certificate for the domain in the guest? Then it is reused and no token is needed.
-- A certbot deploy hook imports every renewed certificate into UniFi OS. This restarts UniFi OS for a few minutes.
+- A certbot deploy hook imports every renewed certificate into UniFi OS. The web UI restarts briefly.
 - After an import the script checks that UniFi OS serves the new certificate, and restores the old one if not.
 - `--check` and every normal run warn if the certificate has expired, expires within 14 days, or was renewed but never imported.
 - An old hook that calls `unifi-osserver-ssl-import` is disabled, because this one replaces it.

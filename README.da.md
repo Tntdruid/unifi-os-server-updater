@@ -59,7 +59,7 @@ Andre flag: `--no-snapshot` (hvis storage ikke understøtter snapshots), `--no-r
   (skabelonen *Edit zone DNS*, begrænset til dit domæne) og gemmer det i containeren/VM'en, så kun root kan læse det.
   Når du fortsætter, accepterer du Let's Encrypts vilkår.
 - Findes der allerede et certbot-certifikat til domænet, bruges det, og så skal der intet token til.
-- En deploy-hook lægger automatisk hvert fornyet certifikat ind i UniFi OS, som så genstarter og er nede et par minutter.
+- En deploy-hook lægger automatisk hvert fornyet certifikat ind i UniFi OS. Web-UI'et genstarter kort.
 - Scriptet tjekker, at UniFi OS bruger det nye certifikat, og lægger det gamle tilbage, hvis det ikke lykkes.
 - `--check` og alle normale kørsler advarer, hvis certifikatet er udløbet, udløber inden for 14 dage eller er fornyet uden at være lagt ind.
 - En gammel hook, der kalder `unifi-osserver-ssl-import`, slås fra, fordi den nye erstatter den.

@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.1.1 - 2026-12-26
+
+### Fixed
+- `--setup-cert` failed on UniFi OS Server 5.1.42 with `unrecognized subcommand 'stop'`. The certificate is now loaded by restarting only `unifi-core` inside the container, with a restart of `uosserver.service` as fallback. The web UI is typically back within seconds.
+
+### Note
+- `--setup-cert` is now confirmed on a live LXC installation (5.1.42) with an existing certbot certificate. Requesting a new certificate with a Cloudflare token, and the VM version, have not been tried live yet.
+
 ## 1.1.0 - 2026-12-26
 
 ### Added

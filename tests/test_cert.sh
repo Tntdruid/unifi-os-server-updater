@@ -42,7 +42,11 @@ run() ( # <function> args...   each call in its own shell, as the script would r
   chown() { :; }
   sleep() { :; }
   flock() { :; }
-  uos_ctl() { echo "$1" >>calls; if [[ "$1" == start && -z "${NO_RELOAD:-}" ]]; then cp conf/unifi-core.crt served.crt; fi; }
+  load() { [[ -n "${NO_RELOAD:-}" ]] || cp conf/unifi-core.crt served.crt; }
+  # Regression 2026-12-26: uosserver 5.1.42 has no start/stop subcommands
+  uosserver() { echo "uosserver $1" >>calls; echo "error: unrecognized subcommand '$1'" >&2; return 2; }
+  uos_podman() { echo "podman $*" >>calls; [[ -z "${NO_EXEC:-}" ]] || return 1; [[ "$*" != *"restart unifi-core" ]] || load; }
+  systemctl() { echo "systemctl $*" >>calls; [[ "$*" != "restart uosserver.service" ]] || load; }
   wait_healthy() { [[ -z "${UNHEALTHY:-}" ]]; }
   "$@"
 )
@@ -65,13 +69,20 @@ run do_import_cert >/dev/null; check "import succeeds" 0 $?
 check "new certificate in place" same "$(same conf/unifi-core.crt new.crt)"
 check "new key in place" same "$(same conf/unifi-core.key new.key)"
 check "status after import" ok "$(status)"
+check "removed uosserver subcommands not used" 0 "$(grep -c '^uosserver' calls)"
+check "only unifi-core restarted" 0 "$(grep -c 'restart uosserver.service' calls)"
 rm -f calls; run do_import_cert >/dev/null; check "second import does not restart" no "$([[ -e calls ]] && echo yes || echo no)"
 
 reset old; certbot_has new; echo unifi.example.com >state/cert-domain
 UNHEALTHY=1 run do_import_cert >/dev/null; check "unhealthy import fails" 1 $?
 check "old certificate restored" same "$(same conf/unifi-core.crt old.crt)"
 check "old key restored" same "$(same conf/unifi-core.key old.key)"
-check "UniFi started again" start "$(tail -1 calls)"
+check "unifi-core restarted again after restore" 2 "$(grep -c 'restart unifi-core' calls)"
+check "UniFi serves the old certificate again" same "$(same served.crt old.crt)"
+
+reset old; certbot_has new; echo unifi.example.com >state/cert-domain
+NO_EXEC=1 run do_import_cert >/dev/null; check "falls back to restarting the service" 0 $?
+check "fallback serves the new certificate" same "$(same served.crt new.crt)"
 
 reset old; certbot_has new; echo unifi.example.com >state/cert-domain
 NO_RELOAD=1 run do_import_cert >/dev/null; check "certificate not served fails" 1 $?
