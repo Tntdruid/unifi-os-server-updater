@@ -2,8 +2,10 @@
 # uos-host-update — update UniFi OS Server in a Proxmox LXC container or VM safely (runs on the PROXMOX HOST)
 #
 #   ./uos-host-update.sh <ID>              snapshot -> update -> health check -> rollback on failure
-#   ./uos-host-update.sh <ID> --check      only show installed vs. latest version
+#   ./uos-host-update.sh <ID> --check      only show installed vs. latest version and certificate status
 #   ./uos-host-update.sh <ID> --diagnose   show why the built-in updater fails
+#   ./uos-host-update.sh <ID> --setup-cert unifi.example.com [--email you@example.com]
+#                                          Let's Encrypt via Cloudflare DNS, imported automatically on renewal
 #
 # Options:
 #   --force           reinstall even if up to date / version unknown
@@ -31,15 +33,19 @@ ROLLBACK=1
 OS_UPGRADE=1
 KEEP=2
 TIMEOUT_MIN=60
+CERT_DOMAIN=""
+CERT_EMAIL=""
 
 log() { printf '[%s] %s\n' "$(date '+%F %T')" "$*"; }
 die() { log "ERROR: $*"; exit 1; }
-usage() { sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
   --check) MODE="check" ;;
   --diagnose) MODE="diagnose" ;;
+  --setup-cert) MODE="setup-cert"; CERT_DOMAIN="${2:?--setup-cert needs a domain}"; shift ;;
+  --email) CERT_EMAIL="${2:?--email needs an address}"; shift ;;
   --force) FORCE=1 ;;
   --no-snapshot) SNAPSHOT=0; ROLLBACK=0 ;;
   --no-rollback) ROLLBACK=0 ;;
@@ -54,6 +60,10 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ "$ID" =~ ^[0-9]+$ ]] || usage 2
+if [[ "$MODE" == "setup-cert" ]]; then
+  [[ "$CERT_DOMAIN" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?\.[A-Za-z]{2,}$ && "$CERT_DOMAIN" != *..* ]] ||
+    die "Not a valid domain: $CERT_DOMAIN"
+fi
 command -v pct >/dev/null || command -v qm >/dev/null || die "Run this on the Proxmox host"
 command -v jq >/dev/null || die "jq missing: apt install jq"
 [[ -f "$GUEST_SCRIPT" ]] || die "Missing $GUEST_SCRIPT"
@@ -113,6 +123,50 @@ push_guest_script() {
   fi
 }
 
+# The token goes through stdin, so it never shows up in a process list or shell history
+save_token() {
+  if [[ "$KIND" == "lxc" ]]; then
+    printf '%s\n' "$1" | pct exec "$ID" -- "$GUEST_PATH" --save-token
+  else
+    local json
+    json="$(printf '%s\n' "$1" | qm guest exec "$ID" --pass-stdin 1 --timeout 30 -- "$GUEST_PATH" --save-token)" &&
+      [[ "$(jq -r '.exitcode // 1' <<<"$json")" == "0" ]]
+  fi
+}
+
+setup_cert() {
+  local token="" args=(--setup-cert "$CERT_DOMAIN")
+  if ! gexec 30 test -e "/etc/letsencrypt/renewal/$CERT_DOMAIN.conf" >/dev/null &&
+    ! gexec 30 test -s /etc/letsencrypt/uos-cloudflare.ini >/dev/null; then
+    [[ -t 0 ]] || die "Run --setup-cert in a terminal: it asks for a Cloudflare API token"
+    echo "Create a Cloudflare API token with the template \"Edit zone DNS\", limited to your domain."
+    echo "It is stored in the guest, readable by root only. By continuing you accept the Let's Encrypt terms of service."
+    read -rsp "Cloudflare API token (hidden): " token
+    echo
+    save_token "$token" || die "Could not store the token"
+  fi
+  [[ -n "$CERT_EMAIL" ]] && args+=(--email "$CERT_EMAIL")
+  log "Setting up the certificate for $CERT_DOMAIN (can take several minutes)"
+  gexec 3000 "$GUEST_PATH" "${args[@]}" || die "Certificate setup failed (see /var/log/uos-update.log in the guest)"
+  log "SUCCESS: certificate for $CERT_DOMAIN is installed and will be renewed automatically"
+}
+
+# Turns the CERT_* lines from the guest into one readable line
+report_cert() { # <check output>
+  local status end days
+  status="$(sed -n 's/^CERT_STATUS=//p' <<<"$1")"
+  end="$(sed -n 's/^CERT_EXPIRES=//p' <<<"$1")"
+  days="$(sed -n 's/^CERT_DAYS=//p' <<<"$1")"
+  case "$status" in
+  ok) log "Certificate: OK, valid until $end ($days days)" ;;
+  default) log "Certificate: UniFi OS default (self-signed)" ;;
+  expiring) log "WARNING: the certificate expires in $days days ($end)" ;;
+  expired) log "WARNING: the certificate EXPIRED on $end" ;;
+  not-imported) log "WARNING: certbot has a newer certificate that UniFi OS does not use. Fix: $0 $ID --setup-cert <domain>" ;;
+  *) log "Certificate: could not be read" ;;
+  esac
+}
+
 prune_snapshots() {
   local snaps n
   mapfile -t snaps < <(pvesh get "/nodes/$(hostname)/$KIND/$ID/snapshot" --output-format json 2>/dev/null |
@@ -154,11 +208,17 @@ if [[ "$MODE" == "diagnose" ]]; then
   exit 0
 fi
 
+if [[ "$MODE" == "setup-cert" ]]; then
+  setup_cert
+  exit 0
+fi
+
 CHECK="$(gexec 120 "$GUEST_PATH" --check)" || die "Version check failed: $CHECK"
 INSTALLED="$(sed -n 's/^INSTALLED=//p' <<<"$CHECK")"
 LATEST="$(sed -n 's/^LATEST=//p' <<<"$CHECK")"
 AVAILABLE="$(sed -n 's/^UPDATE_AVAILABLE=//p' <<<"$CHECK")"
 log "$KIND $ID: installed=$INSTALLED latest=$LATEST update_available=$AVAILABLE"
+report_cert "$CHECK"
 
 [[ "$MODE" == "check" ]] && exit 0
 if [[ "$AVAILABLE" != "yes" && $FORCE -eq 0 ]]; then

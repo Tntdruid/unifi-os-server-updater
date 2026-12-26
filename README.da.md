@@ -39,7 +39,7 @@ chmod +x /root/uos-*.sh
 apt install -y jq            # hvis den mangler
 
 /root/uos-host-update.sh 105 --diagnose   # 105 = CT-/VM-ID. Viser HVORFOR den indbyggede update fejler
-/root/uos-host-update.sh 105 --check      # installeret vs. nyeste version
+/root/uos-host-update.sh 105 --check      # installeret vs. nyeste version + certifikatets status
 /root/uos-host-update.sh 105              # opdatér (snapshot + rollback)
 ```
 
@@ -48,6 +48,21 @@ Derefter husker det versionen.
 
 Andre flag: `--no-snapshot` (hvis storage ikke understøtter snapshots), `--no-rollback`, `--no-os-upgrade`,
 `--keep N`, `--timeout MIN`.
+
+### Let's Encrypt-certifikat (Cloudflare DNS)
+
+```bash
+/root/uos-host-update.sh 105 --setup-cert unifi.eksempel.dk [--email dig@eksempel.dk]
+```
+
+- Bruger certbot med DNS-challenge, så ingen porte skal åbnes. Scriptet spørger efter et Cloudflare API-token
+  (skabelonen *Edit zone DNS*, begrænset til dit domæne) og gemmer det i containeren/VM'en, så kun root kan læse det.
+  Når du fortsætter, accepterer du Let's Encrypts vilkår.
+- Findes der allerede et certbot-certifikat til domænet, bruges det, og så skal der intet token til.
+- En deploy-hook lægger automatisk hvert fornyet certifikat ind i UniFi OS, som så genstarter og er nede et par minutter.
+- Scriptet tjekker, at UniFi OS bruger det nye certifikat, og lægger det gamle tilbage, hvis det ikke lykkes.
+- `--check` og alle normale kørsler advarer, hvis certifikatet er udløbet, udløber inden for 14 dage eller er fornyet uden at være lagt ind.
+- En gammel hook, der kalder `unifi-osserver-ssl-import`, slås fra, fordi den nye erstatter den.
 
 ### Automatisk hver søndag kl. 04 (valgfrit)
 

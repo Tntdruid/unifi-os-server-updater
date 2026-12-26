@@ -56,7 +56,7 @@ Keep both files in the same folder. The host script copies the guest script into
 
 ```bash
 ./uos-host-update.sh <ID> --diagnose   # why does the built-in updater fail?
-./uos-host-update.sh <ID> --check      # installed vs. latest version
+./uos-host-update.sh <ID> --check      # installed vs. latest version + certificate status
 ./uos-host-update.sh <ID>              # update (snapshot + auto-rollback)
 ```
 
@@ -78,6 +78,23 @@ Example output:
 SUCCESS: UniFi OS Server is on 5.1.42
 ```
 
+### Let's Encrypt certificate (Cloudflare DNS)
+
+```bash
+./uos-host-update.sh <ID> --setup-cert unifi.example.com [--email you@example.com]
+```
+
+- Uses certbot with the DNS challenge, so no ports have to be open. The script asks for a Cloudflare API token
+  (template *Edit zone DNS*, limited to your domain) and stores it in the guest, readable by root only.
+  By continuing you accept the Let's Encrypt terms of service.
+- Already have a certbot certificate for the domain in the guest? Then it is reused and no token is needed.
+- A certbot deploy hook imports every renewed certificate into UniFi OS. This restarts UniFi OS for a few minutes.
+- After an import the script checks that UniFi OS serves the new certificate, and restores the old one if not.
+- `--check` and every normal run warn if the certificate has expired, expires within 14 days, or was renewed but never imported.
+- An old hook that calls `unifi-osserver-ssl-import` is disabled, because this one replaces it.
+
+With a custom certificate the update button in the UniFi OS web UI may keep failing (see above). Use this script to update.
+
 ### Automatic weekly updates
 
 ```bash
@@ -95,6 +112,13 @@ uos-guest-update --run      # detaches into systemd and follows the log; Ctrl+C 
 ```
 
 Run this way, the script takes **no** snapshot, so make one yourself. The log is in `/var/log/uos-update.log`.
+
+## Tests
+
+```bash
+bash tests/test_cert.sh   # needs OpenSSL 3.4+
+bash tests/test_host.sh   # needs jq
+```
 
 ## Requirements
 

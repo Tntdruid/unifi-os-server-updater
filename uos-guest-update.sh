@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
-# uos-guest-update — robust updater for UniFi OS Server on Linux (runs INSIDE the VM)
+# uos-guest-update — robust updater for UniFi OS Server on Linux (runs INSIDE the LXC/VM)
 #
-#   uos-guest-update --check        show installed vs. latest version
+#   uos-guest-update --check        show installed vs. latest version and certificate status
 #   uos-guest-update --diagnose     collect info on why the built-in updater fails
 #   uos-guest-update --run          update (detaches into systemd, survives SSH drop)
+#   uos-guest-update --setup-cert DOMAIN [--email ADDR]
+#                                   Let's Encrypt via Cloudflare DNS + automatic import on renewal
+#   uos-guest-update --save-token   store a Cloudflare API token read from stdin
+#   uos-guest-update --import-cert  put the current Let's Encrypt certificate into UniFi OS
 #
 # Options for --run:
 #   --force            reinstall even if already on latest / version unknown
@@ -25,6 +29,10 @@ LOCK="/run/uos-update.lock"
 HEALTH_URL="https://127.0.0.1:11443/"
 HEALTH_TIMEOUT=900      # seconds to wait for the web UI after install
 INSTALL_TIMEOUT=2700    # max seconds for the Ubiquiti installer
+INSTALL_PATH="/usr/local/sbin/uos-guest-update"
+LE_DIR="/etc/letsencrypt"
+CF_TOKEN_FILE="$LE_DIR/uos-cloudflare.ini"
+CERT_WARN_DAYS=14
 SELF="$(readlink -f "$0")"
 # /usr/local/sbin first: the community LXC script puts a tolerant sysctl wrapper there
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -43,30 +51,14 @@ STATUS="failed"
 FROM_VER="unknown"
 TO_VER="unknown"
 UPDATER_WAS_ACTIVE=0
+CERT_DOMAIN=""
+CERT_EMAIL=""
+CERT_DIRTY=0            # 1 while new certificate files are in place but not verified
 
 log() { printf '[%s] %s\n' "$(date '+%F %T')" "$*"; }
 die() { log "ERROR: $*"; exit 1; }
 
-usage() { sed -n '2,16p' "$SELF" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
-
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-  --check) MODE="check" ;;
-  --diagnose) MODE="diagnose" ;;
-  --run) MODE="run" ;;
-  --force) FORCE=1; PASSTHRU+=("$1") ;;
-  --no-os-upgrade) OS_UPGRADE=0; PASSTHRU+=("$1") ;;
-  --foreground) FOREGROUND=1 ;;
-  --detach) DETACH=1 ;;
-  --run-id) RUN_ID="${2:?--run-id needs a value}"; PASSTHRU+=("$1" "$2"); shift ;;
-  -h | --help) usage 0 ;;
-  *) echo "Unknown option: $1" >&2; usage 2 ;;
-  esac
-  shift
-done
-[[ -n "$MODE" ]] || usage 2
-[[ $EUID -eq 0 ]] || { echo "Run as root" >&2; exit 1; }
-mkdir -p "$STATE_DIR" "$WORK_DIR"
+usage() { sed -n '2,21p' "$SELF" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
 # ---------------------------------------------------------------- helpers ---
 
@@ -222,7 +214,202 @@ write_result() {
   log "Result: $STATUS ($FROM_VER -> $TO_VER)"
 }
 
+# ------------------------------------------------------------ certificates ---
+
+uos_config_dir() {
+  local home
+  home="$(getent passwd uosserver | cut -d: -f6 || true)"
+  echo "${home:-/home/uosserver}/.local/share/containers/storage/volumes/uosserver_data/_data/unifi-core/config"
+}
+
+uos_ctl() { # start|stop   (9>&-: a long-lived child must not keep our lock)
+  if command -v uosserver >/dev/null; then uosserver "$1" 9>&-; else systemctl "$1" uosserver.service; fi
+}
+
+# Certificate UniFi OS actually serves right now (PEM, empty if unreachable)
+served_cert() {
+  timeout 10 openssl s_client -connect 127.0.0.1:11443 </dev/null 2>/dev/null | openssl x509 2>/dev/null || true
+}
+
+# SHA256 fingerprint of the first certificate on stdin (empty if there is none)
+cert_fp() { openssl x509 -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2 || true; }
+
+# Domain whose Let's Encrypt certificate belongs in UniFi OS. Without --setup-cert it is
+# recognised by the served certificate naming a domain that certbot manages.
+cert_domain() { # <served PEM>
+  local n
+  if [[ -s "$STATE_DIR/cert-domain" ]]; then cat "$STATE_DIR/cert-domain"; return 0; fi
+  for n in $(openssl x509 -noout -ext subjectAltName 2>/dev/null <<<"$1" | grep -oE 'DNS:[A-Za-z0-9.-]+' | cut -d: -f2 || true); do
+    if [[ -e "$LE_DIR/live/$n/fullchain.pem" ]]; then echo "$n"; return 0; fi
+  done
+}
+
+# Prints CERT_STATUS=ok|expiring|expired|not-imported|default|unknown, CERT_EXPIRES, CERT_DAYS
+cert_status() {
+  local pem end days domain live status
+  pem="$(served_cert)"
+  if [[ -z "$pem" ]]; then echo "CERT_STATUS=unknown"; return 0; fi
+  end="$(openssl x509 -noout -enddate <<<"$pem" | cut -d= -f2)"
+  days=$(( ($(date -d "$end" +%s) - $(date +%s)) / 86400 ))
+  domain="$(cert_domain "$pem")"
+  live="$LE_DIR/live/$domain/fullchain.pem"
+  if [[ -n "$domain" && -e "$live" ]] && openssl x509 -checkend 0 -noout <"$live" >/dev/null &&
+    [[ "$(cert_fp <"$live")" != "$(cert_fp <<<"$pem")" ]]; then
+    status="not-imported"
+  elif [[ "$(openssl x509 -noout -subject_hash <<<"$pem")" == "$(openssl x509 -noout -issuer_hash <<<"$pem")" ]]; then
+    status="default"
+  elif ! openssl x509 -checkend 0 -noout <<<"$pem" >/dev/null; then
+    status="expired"
+  elif (( days < CERT_WARN_DAYS )); then
+    status="expiring"
+  else
+    status="ok"
+  fi
+  echo "CERT_STATUS=$status"
+  echo "CERT_EXPIRES=$end"
+  echo "CERT_DAYS=$days"
+}
+
+# Replace a file in one step, keeping owner and mode of the one it replaces
+put_file() { # <src> <dest>
+  local tmp="$2.uos-new"
+  (umask 077 && cat "$1" >"$tmp")
+  if [[ -e "$2" ]]; then
+    chown --reference="$2" "$tmp"
+    chmod --reference="$2" "$tmp"
+  else
+    chown root:uosserver "$tmp"
+    chmod 640 "$tmp"
+  fi
+  mv -f "$tmp" "$2"
+}
+
+# EXIT trap: put the previous certificate back if the new one was not verified
+restore_cert() {
+  (( CERT_DIRTY )) || return 0
+  CERT_DIRTY=0
+  local dir f
+  dir="$(uos_config_dir)"
+  log "Restoring the previous certificate"
+  uos_ctl stop || true
+  for f in unifi-core.crt unifi-core.key; do
+    if [[ -e "$dir/$f.uos-bak" ]]; then cp -p "$dir/$f.uos-bak" "$dir/$f"; else rm -f "$dir/$f"; fi
+  done
+  uos_ctl start || log "ERROR: could not start UniFi OS"
+}
+
+wait_served() { # <fingerprint>
+  local i
+  for ((i = 0; i < 30; i++)); do
+    [[ "$(served_cert | cert_fp)" == "$1" ]] && return 0
+    sleep 10
+  done
+  return 1
+}
+
+install_cert() { # <domain>
+  local crt="$LE_DIR/live/$1/fullchain.pem" key="$LE_DIR/live/$1/privkey.pem" dir fp f
+  [[ -e "$crt" && -e "$key" ]] || die "No Let's Encrypt certificate for $1 in $LE_DIR/live"
+  openssl x509 -checkend 0 -noout <"$crt" >/dev/null || die "The certificate for $1 has expired; certbot has not renewed it"
+  [[ "$(openssl x509 -noout -pubkey <"$crt")" == "$(openssl pkey -pubout <"$key")" ]] || die "Certificate and private key do not match"
+  openssl x509 -noout -text <"$crt" | grep -q 'Public Key Algorithm: rsaEncryption' ||
+    log "WARNING: not an RSA key; UniFi OS may not accept it"
+  dir="$(uos_config_dir)"
+  [[ -d "$dir" ]] || die "UniFi OS config folder not found: $dir"
+  fp="$(cert_fp <"$crt")"
+  if [[ "$(served_cert | cert_fp)" == "$fp" ]]; then
+    log "UniFi OS already uses the current certificate for $1"
+    return 0
+  fi
+
+  for f in unifi-core.crt unifi-core.key; do
+    rm -f "$dir/$f.uos-bak"
+    if [[ -e "$dir/$f" ]]; then cp -p "$dir/$f" "$dir/$f.uos-bak"; fi
+  done
+  log "Installing the certificate for $1 (UniFi OS restarts)"
+  CERT_DIRTY=1
+  uos_ctl stop
+  put_file "$crt" "$dir/unifi-core.crt"
+  put_file "$key" "$dir/unifi-core.key"
+  uos_ctl start
+  wait_healthy || die "UniFi OS did not come up with the new certificate"
+  wait_served "$fp" || die "UniFi OS does not serve the new certificate"
+  CERT_DIRTY=0
+  log "Certificate installed, valid until $(openssl x509 -noout -enddate <"$crt" | cut -d= -f2)"
+}
+
 # ------------------------------------------------------------------ modes ---
+
+# Also run by certbot's deploy hook
+do_import_cert() {
+  local domain
+  exec > >(tee -a "$LOG") 2>&1
+  trap restore_cert EXIT
+  trap 'log "Failed at line $LINENO: $BASH_COMMAND"' ERR
+  [[ -s "$STATE_DIR/cert-domain" ]] || die "No domain set up. Run --setup-cert first."
+  domain="$(<"$STATE_DIR/cert-domain")"
+  if [[ -n "${RENEWED_LINEAGE:-}" && "${RENEWED_LINEAGE##*/}" != "$domain" ]]; then exit 0; fi
+  exec 9>"$LOCK"
+  flock -w 3600 9 || die "An update is still running"
+  install_cert "$domain"
+}
+
+do_save_token() {
+  local token
+  IFS= read -r token || true
+  [[ "$token" =~ ^[A-Za-z0-9_-]{20,}$ ]] || die "That does not look like a Cloudflare API token"
+  mkdir -p "$LE_DIR"
+  rm -f "$CF_TOKEN_FILE"
+  (umask 077 && printf 'dns_cloudflare_api_token = %s\n' "$token" >"$CF_TOKEN_FILE")
+}
+
+do_setup_cert() {
+  local d="$CERT_DOMAIN" crt="$LE_DIR/live/$CERT_DOMAIN/fullchain.pem" hooks="$LE_DIR/renewal-hooks/deploy" h lines rc=0
+  local email=(--register-unsafely-without-email)
+  [[ "$d" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?\.[A-Za-z]{2,}$ && "$d" != *..* ]] || die "Not a valid domain: $d"
+  [[ -n "$CERT_EMAIL" ]] && email=(-m "$CERT_EMAIL")
+  [[ -d "$(uos_config_dir)" ]] || die "UniFi OS config folder not found: $(uos_config_dir)"
+
+  # Our hook replaces hooks that call the third-party import script; both would restart UniFi OS
+  mkdir -p "$hooks"
+  for h in "$hooks"/*; do
+    if [[ -f "$h" && -x "$h" ]] && grep -q 'unifi-osserver-ssl-import' "$h"; then
+      log "Disabling old hook $h (replaced by uos-import-cert)"
+      chmod a-x "$h"
+    fi
+  done
+
+  if [[ -e "$crt" ]] && openssl x509 -checkend 0 -noout <"$crt" >/dev/null; then
+    log "Using the existing certbot certificate for $d"
+  elif [[ -e "$LE_DIR/renewal/$d.conf" ]]; then
+    log "Renewing the existing certbot certificate for $d"
+    certbot renew --cert-name "$d" --no-random-sleep-on-renew
+  else
+    [[ -s "$CF_TOKEN_FILE" ]] || die "No Cloudflare API token stored (use --save-token)"
+    log "Installing certbot"
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq
+    apt-get install -y -qq certbot python3-certbot-dns-cloudflare >/dev/null
+    log "Requesting a Let's Encrypt certificate for $d"
+    certbot certonly --non-interactive --agree-tos "${email[@]}" \
+      --dns-cloudflare --dns-cloudflare-credentials "$CF_TOKEN_FILE" --dns-cloudflare-propagation-seconds 30 \
+      --key-type rsa --rsa-key-size 2048 --cert-name "$d" -d "$d"
+  fi
+
+  [[ "$SELF" == "$INSTALL_PATH" ]] || install -m 0755 "$SELF" "$INSTALL_PATH"
+  printf '%s\n' "$d" >"$STATE_DIR/cert-domain"
+  printf '#!/bin/sh\nexec %s --import-cert\n' "$INSTALL_PATH" >"$hooks/uos-import-cert"
+  chmod 0755 "$hooks/uos-import-cert"
+  systemctl enable --now certbot.timer >/dev/null 2>&1 || log "WARNING: certbot.timer is not available; make sure certbot runs regularly"
+  log "Automatic import after renewal is set up"
+
+  # In its own unit, so a dropped connection cannot stop it halfway
+  touch "$LOG"
+  lines="$(wc -l <"$LOG")"
+  systemd-run --quiet --collect --wait --unit "uos-cert-$(date +%s)" "$INSTALL_PATH" --import-cert || rc=$?
+  tail -n "+$((lines + 1))" "$LOG"
+  (( rc == 0 )) || die "The certificate could not be imported"
+}
 
 do_check() {
   ensure_tools
@@ -236,6 +423,7 @@ do_check() {
   else
     echo "UPDATE_AVAILABLE=no"
   fi
+  cert_status || true
 }
 
 do_diagnose() {
@@ -337,7 +525,7 @@ do_run() {
 
   log "Running installer (timeout ${INSTALL_TIMEOUT}s)"
   local rc=0
-  timeout "$INSTALL_TIMEOUT" "$BIN" < <(yes y) || rc=$?
+  timeout "$INSTALL_TIMEOUT" "$BIN" < <(yes y) 9>&- || rc=$?
   (( rc == 0 )) || die "Installer exited with code $rc"
 
   wait_healthy || die "UniFi OS did not come up within ${HEALTH_TIMEOUT}s after install"
@@ -357,8 +545,37 @@ do_run() {
   log "===== Update to $LATEST_VER completed"
 }
 
+# Sourced by the tests: only define the functions
+[[ "${BASH_SOURCE[0]}" == "$0" ]] || return 0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+  --check) MODE="check" ;;
+  --diagnose) MODE="diagnose" ;;
+  --run) MODE="run" ;;
+  --setup-cert) MODE="setup-cert"; CERT_DOMAIN="${2:?--setup-cert needs a domain}"; shift ;;
+  --email) CERT_EMAIL="${2:?--email needs a value}"; shift ;;
+  --save-token) MODE="save-token" ;;
+  --import-cert) MODE="import-cert" ;;
+  --force) FORCE=1; PASSTHRU+=("$1") ;;
+  --no-os-upgrade) OS_UPGRADE=0; PASSTHRU+=("$1") ;;
+  --foreground) FOREGROUND=1 ;;
+  --detach) DETACH=1 ;;
+  --run-id) RUN_ID="${2:?--run-id needs a value}"; PASSTHRU+=("$1" "$2"); shift ;;
+  -h | --help) usage 0 ;;
+  *) echo "Unknown option: $1" >&2; usage 2 ;;
+  esac
+  shift
+done
+[[ -n "$MODE" ]] || usage 2
+[[ $EUID -eq 0 ]] || { echo "Run as root" >&2; exit 1; }
+mkdir -p "$STATE_DIR" "$WORK_DIR"
+
 case "$MODE" in
 check) do_check ;;
 diagnose) do_diagnose ;;
 run) do_run ;;
+setup-cert) do_setup_cert ;;
+save-token) do_save_token ;;
+import-cert) do_import_cert ;;
 esac
